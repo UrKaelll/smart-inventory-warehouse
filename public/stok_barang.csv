@@ -1,4 +1,4 @@
-SKU,Nama_Barang,Stok,Min_Stok,Harga,Supplier
+SKU,Nama_Barang,Stok_Saat_Ini,Batas_Minimum,Harga,Supplier
 SKU-001,Kardus Packing Besar,10,25,5000,PT Kemasan Jaya
 SKU-002,Bubble Wrap 50m,12,20,45000,PT Plastik Makmur
 SKU-003,Lakban Bening 2 Inch,15,25,12000,PT Kemasan Jaya
