@@ -186,8 +186,55 @@ export default function SmartInventoryDashboard() {
   };
 
   const handleApprovePO = () => {
+    const poItems = agentResponse?.poDraft || [];
+    if (poItems.length === 0) return;
+
+    const timeStr = new Date().toLocaleTimeString('id-ID', {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+
+    // 1. Update stok instan (tanpa delay) sesuai jumlah di PO
+    setInventory((prev) =>
+      prev.map((item) => {
+        const poItem = poItems.find((p) => p.SKU === item.SKU);
+        if (!poItem) return item;
+        const currentStock = Number(item.Stok_Saat_Ini);
+        const qty = Number(poItem.Jumlah_Pesan);
+        const baseStock = isNaN(currentStock) || currentStock < 0 ? 0 : currentStock;
+        return {
+          ...item,
+          Stok_Saat_Ini: baseStock + qty,
+        };
+      })
+    );
+
+    // 2. Picu animasi barang masuk 3D secara langsung & cepat (tanpa antrean 850ms)
+    const newPackages = poItems.map((poItem, idx) => ({
+      id: `po-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      direction: 'IN',
+      sku: poItem.SKU,
+      nama: poItem.Nama_Barang,
+      createdAt: Date.now(),
+    }));
+
+    setActivePackages((prev) => [...prev, ...newPackages]);
+
+    // Nyalakan flash scanner jalur masuk (IN)
+    setTimeout(() => setScannerFlash('IN'), 950);
+    setTimeout(() => setScannerFlash(null), 1500);
+
+    // Bersihkan box dari lintasan setelah animasi selesai (3.65 detik)
+    const newIds = new Set(newPackages.map((p) => p.id));
+    setTimeout(() => {
+      setActivePackages((prev) => prev.filter((p) => !newIds.has(p.id)));
+    }, 3650);
+
+    // 3. Catat ke riwayat pergerakan & ubah status persetujuan
     setPoApprovalStatus('APPROVED');
-    addLog(`Purchase Order resmi disetujui dan diteruskan ke supplier.`);
+    const summaryItems = poItems.map((p) => `${p.SKU} (+${p.Jumlah_Pesan})`).join(', ');
+    addLog(`${timeStr} · PO Disetujui! Masuk instan: ${summaryItems}`);
   };
 
   const handleRejectPO = () => {
