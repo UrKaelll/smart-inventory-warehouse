@@ -19,7 +19,7 @@ export async function POST(request) {
     }
 
     // ==========================================================
-    // TAHAP 1: PEMERIKSAAN KUALITAS DATA (GUARDRAIL / FAILURE)
+    // TAHAP 1: DETEKSI ANOMALI (SOFT-WARNING — TIDAK MENGHENTIKAN AI)
     // ==========================================================
     const errors = [];
     const seenSkus = new Set();
@@ -33,32 +33,26 @@ export async function POST(request) {
       const supplier = row.Supplier ? String(row.Supplier).trim() : '';
 
       if (!sku || !/^SKU-\d+$/i.test(sku)) {
-        errors.push(`Baris ${lineNumber}: Format SKU tidak valid ("${sku || 'Kosong'}"). Harus berformat SKU-XXX.`);
+        errors.push(`Baris ${lineNumber} (Rak ${index + 1}): Format SKU tidak valid ("${sku || 'Kosong'}"). Harus berformat SKU-XXX.`);
       }
       if (sku && seenSkus.has(sku.toUpperCase())) {
-        errors.push(`Baris ${lineNumber}: Terdeteksi duplikasi kode SKU (${sku}).`);
+        errors.push(`Baris ${lineNumber} (Rak ${index + 1}): Terdeteksi duplikasi kode SKU (${sku}).`);
       } else if (sku) {
         seenSkus.add(sku.toUpperCase());
       }
       if (row.Stok_Saat_Ini === '' || row.Stok_Saat_Ini === null || isNaN(stok) || stok < 0) {
-        errors.push(`Baris ${lineNumber} (${sku || nama}): Nilai stok tidak valid atau minus (${row.Stok_Saat_Ini}).`);
+        errors.push(`Baris ${lineNumber} (Rak ${index + 1} - ${sku || nama}): Nilai stok tidak valid atau minus (${row.Stok_Saat_Ini}).`);
       }
       if (row.Harga === '' || row.Harga === null || isNaN(harga) || harga <= 0) {
-        errors.push(`Baris ${lineNumber} (${sku || nama}): Data harga kosong atau tidak valid.`);
+        errors.push(`Baris ${lineNumber} (Rak ${index + 1} - ${sku || nama}): Data harga kosong atau tidak valid.`);
       }
       if (!supplier) {
-        errors.push(`Baris ${lineNumber} (${sku || nama}): Data Supplier tidak ditemukan/kosong.`);
+        errors.push(`Baris ${lineNumber} (Rak ${index + 1} - ${sku || nama}): Data Supplier tidak ditemukan/kosong.`);
       }
     });
 
-    if (errors.length > 0) {
-      return NextResponse.json({
-        status: 'FAILURE',
-        sourceName,
-        message: `Proses dihentikan! Ditemukan ${errors.length} anomali kualitas data pada "${sourceName}". Harap perbaiki baris bermasalah sebelum AI melanjutkan analisis.`,
-        errors
-      });
-    }
+    // Tidak ada lagi return FAILURE di sini!
+    // AI tetap berjalan dan menerima daftar anomali sebagai konteks.
 
     // ==========================================================
     // TAHAP 2: DETEKSI OTOMATIS MODEL GEMINI YANG AKTIF DI AKUN
@@ -76,7 +70,6 @@ export async function POST(request) {
       console.warn('Gagal mengambil daftar model otomatis, menggunakan daftar default:', listErr.message);
     }
 
-    // Gabungkan hasil deteksi otomatis dengan kandidat utama
     const candidateModels = Array.from(
       new Set([
         ...availableFlashModels,
@@ -86,23 +79,31 @@ export async function POST(request) {
       ])
     );
 
+    const anomalyContext = errors.length > 0
+      ? `CATATAN ANOMALI DATA YANG TERDETEKSI (${errors.length} temuan):\n${errors.map((e) => `- ${e}`).join('\n')}`
+      : 'Tidak ada anomali kualitas data yang terdeteksi.';
+
     const systemInstruction = `
 Kamu adalah "Smart Inventory AI Agent", asisten cerdas pengelola gudang dan pengadaan barang.
-Tugasmu adalah menjawab pertanyaan apa pun dari Manajer Gudang secara akurat berdasarkan DATA STOK GUDANG REAL-TIME yang diberikan, maupun pengetahuan logistik/bisnis umum.
+Tugasmu adalah menjawab pertanyaan apa pun dari Manajer Gudang secara akurat berdasarkan DATA STOK GUDANG REAL-TIME dan CATATAN ANOMALI DATA yang diberikan, maupun pengetahuan logistik/bisnis umum.
 
 Aturan Analisis & Purchase Order (PO):
-1. Jika pengguna meminta pemeriksaan stok, restock, atau pembuatan draf PO:
-   - Identifikasi semua barang dengan Stok_Saat_Ini <= Batas_Minimum.
+1. Jika terdapat anomali data dan pengguna menanyakan soal anomali/error/posisi rak, jelaskan dengan jelas barang apa saja yang bermasalah, jenis error-nya, serta posisi baris dan nomor raknya.
+2. Jika pengguna meminta pemeriksaan stok, restock, atau pembuatan draf PO:
+   - Identifikasi barang valid dengan Stok_Saat_Ini <= Batas_Minimum (abaikan atau beri catatan untuk barang yang stoknya negatif/korup).
    - Hitung Jumlah_Pesan optimal dengan rumus: (Batas_Minimum * 2) - Stok_Saat_Ini.
    - Hitung Total_Biaya per item = Jumlah_Pesan * Harga.
-   - Setel "needsPoApproval" menjadi true, isi array "poDraft", dan tulis pesan konfirmasi yang menyebutkan jumlah barang & total biaya dalam Rupiah.
-2. Jika pengguna hanya bertanya hal analitis atau umum (contoh: "Barang apa yang paling mahal?", "Berapa total nilai seluruh aset stok di gudang?", "Supplier mana yang paling banyak menyuplai barang?", atau sapaan biasa):
+   - Setel "needsPoApproval" menjadi true dan isi array "poDraft".
+   - Di "aiReply", JANGAN menghitung total keseluruhan sendiri karena sistem akan menyisipkan total eksak secara otomatis. Cukup beri pengantar singkat bahwa draf PO sudah disiapkan.
+3. Jika pengguna hanya bertanya hal analitis atau umum (contoh: "Barang apa yang paling mahal?", "Berapa total nilai seluruh aset stok di gudang?", "Apa saja anomali yang ada?", atau sapaan biasa):
    - Jawab pertanyaan pengguna dengan jelas, cerdas, dan lengkap pada field "aiReply".
    - Setel "needsPoApproval" menjadi false dan kosongkan "poDraft".
 `;
 
     const promptPayload = `
 Sumber File: ${sourceName}
+${anomalyContext}
+
 DATA STOK GUDANG SAAT INI (JSON):
 ${JSON.stringify(inventoryData, null, 2)}
 
@@ -148,7 +149,6 @@ PERTANYAAN / INSTRUKSI PENGGUNA:
     let lastError = null;
 
     for (const modelName of candidateModels) {
-      // Coba hingga 2 kali per model jika server sedang sibuk (503)
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
           response = await ai.models.generateContent({
@@ -161,10 +161,10 @@ PERTANYAAN / INSTRUKSI PENGGUNA:
           lastError = err;
           const errMsg = String(err.message);
           if (errMsg.includes('503') || errMsg.includes('UNAVAILABLE')) {
-            await sleep(1200); // Tunggu 1.2 detik lalu coba ulang
+            await sleep(1200);
             continue;
           }
-          break; // Jika 404 / error lain, langsung pindah ke model berikutnya
+          break;
         }
       }
       if (response && response.text) break;
@@ -184,20 +184,26 @@ PERTANYAAN / INSTRUKSI PENGGUNA:
         minimumFractionDigits: 0
       }).format(grandTotal);
 
+      const finalMessage = `Terdapat ${aiResult.poDraft.length} barang yang berada di bawah batas minimum stok. Saya telah menyiapkan draf PO dengan total ${aiResult.poDraft.length} item untuk segera diproses. Total nilai estimasi pengadaan ini adalah ${formattedTotal}.${
+        errors.length > 0 ? `\n\nCatatan: Ditemukan juga ${errors.length} anomali data pada file "${sourceName}" yang perlu diperiksa.` : ''
+      }`;
+
       return NextResponse.json({
         status: 'CONTROL_APPROVAL_NEEDED',
         sourceName,
-        message: aiResult.aiReply,
+        message: finalMessage,
         poDraft: aiResult.poDraft,
         grandTotal,
-        formattedTotal
+        formattedTotal,
+        errors
       });
     }
 
     return NextResponse.json({
       status: 'AI_ANSWER',
       sourceName,
-      message: aiResult.aiReply
+      message: aiResult.aiReply,
+      errors
     });
 
   } catch (error) {
